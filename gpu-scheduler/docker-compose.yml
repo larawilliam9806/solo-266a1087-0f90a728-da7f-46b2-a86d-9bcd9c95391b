@@ -1,0 +1,8 @@
+services:
+  gpu-scheduler:
+    build: .
+    image: gpu-scheduler:latest
+    container_name: gpu-scheduler
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

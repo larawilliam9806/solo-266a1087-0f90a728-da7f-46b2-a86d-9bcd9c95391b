@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU 排程台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <h1>GPU 排程台 <small>两台模拟双卡机器 · Flask</small></h1>
+  <div class="clock">服务器时间 <span id="now-wall">--</span></div>
+</header>
+
+<main class="layout">
+
+  <section class="panel span2">
+    <h2>提交作业</h2>
+    <form id="submit-form" class="form-row">
+      <label>作业名（可选）
+        <input type="text" name="name" maxlength="40" placeholder="自动编号">
+      </label>
+      <label>卡数
+        <select name="gpus">
+          <option value="1">1 张</option>
+          <option value="2" selected>2 张（同一台机器）</option>
+        </select>
+      </label>
+      <label>运行时长（秒）
+        <input type="number" name="duration" min="1" max="86400" value="30" required>
+      </label>
+      <button type="submit">提交排队</button>
+    </form>
+    <p class="hint">规则：每个作业必须一次拿齐同一台机器上的卡；作业到时自动还卡并立即重新调度。</p>
+    <div id="flash" class="flash" hidden></div>
+  </section>
+
+  <section class="panel">
+    <h2>机器与分卡</h2>
+    <div id="machines" class="machines"></div>
+  </section>
+
+  <section class="panel">
+    <h2>等待队列</h2>
+    <div id="head-eta" class="eta"></div>
+    <table class="table">
+      <thead><tr><th>#</th><th>作业</th><th>卡数</th><th>时长</th><th>最早开跑</th></tr></thead>
+      <tbody id="queue-body"></tbody>
+    </table>
+  </section>
+
+  <section class="panel span2">
+    <div class="panel-head">
+      <h2>全部作业</h2>
+      <div class="summary" id="summary"></div>
+      <button id="reset-btn" class="danger" type="button">重置演示</button>
+    </div>
+    <table class="table wide">
+      <thead>
+      <tr>
+        <th>作业</th><th>状态</th><th>卡数</th><th>机器 / 卡号</th>
+        <th>开跑时刻</th><th>还卡时刻</th><th>剩余</th><th>续时</th>
+      </tr>
+      </thead>
+      <tbody id="jobs-body"></tbody>
+    </table>
+  </section>
+
+</main>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -7,6 +7,12 @@
   否则拒绝；续时只有获准后才修改还卡时刻。
 - 作业到时自动还卡，每次还卡后立即重新调度。
 - 所有公开方法都在同一把锁内完成“检查 + 修改”，并发申请同样守住队首 ETA。
+
+时间推进（catch-up）：
+- 任何对外操作（刷新/提交/续时/定时器）都先把状态推进到处理时刻：按时间顺序逐个
+  处理错过的还卡事件，并在“那次应还卡的时刻”立即接班分卡，作业运行时长从该次
+  开跑时刻算起。因此定时器线程晚醒也能补齐全部错过的调度，页面上的占卡情况与
+  等待队列始终对应同一时刻，不会出现“卡已归还但等卡作业还没开跑”。
 """
 
 from __future__ import annotations
@@ -86,7 +92,8 @@ class Scheduler:
             }
             self.jobs[jid] = job
             self.queue.append(jid)
-            self._schedule(now)
+            # 先补齐到当前时刻，再让新作业参与本轮调度
+            self._pump_locked(now)
             return job
 
     def extend(self, job_id: str, extra: int) -> dict:
@@ -99,10 +106,13 @@ class Scheduler:
             job = self.jobs.get(job_id)
             if job is None:
                 raise SchedulerError(f"作业 {job_id} 不存在")
-            if job["status"] != "running":
-                raise SchedulerError("只有运行中的作业可以续时")
             now = self._clock()
+            # 先按处理时刻补齐还卡与接班：到期的作业此时已转为已完成，拒绝续时
+            self._pump_locked(now)
+            if job["status"] != "running":
+                raise SchedulerError("只有运行中的作业可以续时（作业已到期还卡，不能续时）")
             new_release = job["release_at"] + extra
+            # 以处理时刻应有的调度结果（当前队首 ETA）判定是否准许
             eta = self._head_eta_locked(now)
             if eta is not None and new_release > eta:
                 # 续时跨过了队首开跑时间：必须仍能在 eta 把队首安排下去
@@ -139,15 +149,40 @@ class Scheduler:
     def tick(self) -> None:
         """手动推进一轮“到时处理 + 调度”，主要给测试用。"""
         with self.lock:
-            self._schedule(self._clock())
+            self._pump_locked(self._clock())
 
     # ------------------------------------------------------------------ #
     # 调度主流程
     # ------------------------------------------------------------------ #
-    def _schedule(self, now: float) -> None:
-        self._expire_locked(now)
+    def _pump_locked(self, now: float) -> None:
+        """把调度状态推进到 now：补齐期间错过的全部还卡与接班，并武装定时器。
+
+        定时器可能晚醒、网页刷新可能隔了很久，因此不能只在“当前时刻”做一次
+        还卡 + 分卡，而要按还卡时刻逐事件回放：每次只释放到时的作业，并在
+        “那次应还卡的时刻”立即重新分卡。这样接班作业的运行时长从它实际
+        开跑（应开跑）的时刻算起，连环接班也能逐跳补齐。
+        """
+        while True:
+            deadline = self._next_release_locked()
+            if deadline is None or deadline > now:
+                break
+            # 1) 在该还卡时刻释放所有到时作业
+            self._expire_locked(deadline)
+            # 2) 立即在同一时刻接班调度（新作业 start_at = deadline）
+            self._allocate_locked(deadline)
+        # 3) 没有错过的事件时，新提交/仍在队首的作业按当前时刻参与一次调度；
+        #    若上面刚处理过事件，能在历史时刻开跑的作业已经接班，这里对
+        #    剩余作业是空操作（期间没有新释放的卡，能开跑的早就开跑了）。
         self._allocate_locked(now)
         self._arm_timer_locked(now)
+
+    def _next_release_locked(self) -> Optional[float]:
+        releases = [
+            j["release_at"]
+            for j in self.jobs.values()
+            if j["status"] == "running" and j["release_at"] is not None
+        ]
+        return min(releases) if releases else None
 
     def _expire_locked(self, now: float) -> None:
         """到时自动还卡：释放所有 release_at <= now 的作业。"""
@@ -165,7 +200,10 @@ class Scheduler:
                 job["machine"] = None
 
     def _allocate_locked(self, now: float) -> None:
-        """从队首开始尝试分卡；队首优先，后到作业只能做不影响队首 ETA 的插跑。"""
+        """从队首开始尝试分卡；队首优先，后到作业只能做不影响队首 ETA 的插跑。
+
+        now 是本轮接班时刻（补调度时是历史还卡时刻，而不是处理请求的时刻）。
+        """
         allocated = True
         while allocated:
             allocated = False
@@ -268,15 +306,10 @@ class Scheduler:
     # 自动还卡定时器
     # ------------------------------------------------------------------ #
     def _arm_timer_locked(self, now: float) -> None:
-        releases = [
-            j["release_at"]
-            for j in self.jobs.values()
-            if j["status"] == "running" and j["release_at"] is not None
-        ]
-        if not releases:
+        deadline = self._next_release_locked()
+        if deadline is None:
             self._cancel_timer_locked()
             return
-        deadline = min(releases)
         if self._timer is not None and self._timer_deadline == deadline:
             return
         self._cancel_timer_locked()
@@ -298,7 +331,8 @@ class Scheduler:
             # 过期定时器（已经被重新武装过）直接忽略
             if self._timer_deadline != deadline:
                 return
-            self._schedule(self._clock())
+            # 晚醒也没关系：pump 会按还卡时刻逐事件补齐全部错过的调度
+            self._pump_locked(self._clock())
 
     # ------------------------------------------------------------------ #
     # 输入校验 / 视图快照
@@ -319,7 +353,9 @@ class Scheduler:
         """返回给网页/API 的可序列化全量视图。"""
         with self.lock:
             now = self._clock()
-            self._expire_locked(now)
+            # 刷新即补齐：占卡情况与等待队列都按处理时刻应有的调度结果展示，
+            # 两者对应同一时刻，不会出现已还卡却未接班的中间态
+            self._pump_locked(now)
             wall_now = time.time()
 
             def wall(t: Optional[float]) -> Optional[str]:

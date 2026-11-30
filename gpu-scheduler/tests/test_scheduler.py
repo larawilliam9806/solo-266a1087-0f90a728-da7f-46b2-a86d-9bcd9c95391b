@@ -228,3 +228,144 @@ def test_concurrent_submissions_keep_head_eta():
     assert s.jobs[head_id]["status"] == "running"
     assert s.jobs[head_id]["machine"] == "m1"
     assert s.jobs[head_id]["start_at"] == clk.t
+
+
+def test_late_wake_catches_up_missed_schedules_at_due_times(sched):
+    """定时器/刷新晚到：错过的多轮还卡必须逐跳补齐，接班时刻按各次应还卡时刻。"""
+    s, clk = sched  # clk.t = 1000
+    a = s.submit("a", 2, 10)    # m1，1010 还
+    b = s.submit("b", 2, 20)    # m2，1020 还
+    head = s.submit("head", 2, 15)  # 队首，ETA 1010；接班后占到 1025
+    c = s.submit("c", 1, 100)       # 两台机器都满，排在队首后面
+    assert s.snapshot()["head_eta_in_sec"] == 10
+
+    # 一次跳过两个还卡时刻，期间不做任何 tick（模拟定时器晚醒 + 网页才刷新）
+    clk.advance(35)  # 1035
+    snap = s.snapshot()  # 仅刷新就必须补齐全部调度
+
+    # 1010：a 还卡，head 在 m1 接班，时长从 1010 算起 -> 1025 还
+    assert s.jobs[a["id"]]["status"] == "done"
+    h = s.jobs[head["id"]]
+    assert h["status"] == "done"
+    assert h["start_at"] == 1010
+    assert h["release_at"] == 1025
+    # 1020：b 还卡，c 在该时刻接班，运行时长从 1020 算起 -> 1120 还
+    assert s.jobs[b["id"]]["status"] == "done"
+    cj = s.jobs[c["id"]]
+    assert cj["status"] == "running"
+    assert cj["start_at"] == 1020
+    assert cj["release_at"] == 1120
+
+    # 占卡情况与等待队列对应同一时刻：只剩 c 在跑，队列为空
+    assert snap["queue"] == []
+    assert snap["summary"] == {"total": 4, "running": 1, "waiting": 0, "done": 3}
+    busy_gpus = [
+        (m["id"], g["gpu_id"], g["job_id"])
+        for m in snap["machines"] for g in m["gpus"] if g["busy"]
+    ]
+    assert busy_gpus == [(cj["machine"], g, c["id"]) for g in cj["gpu_ids"]]
+
+
+def test_snapshot_alone_runs_waiting_head_after_release(sched):
+    """网页刷新（不依赖定时器线程）也必须让等卡作业在还卡后立刻接班。"""
+    s, clk = sched
+    s.submit("a", 2, 10)       # m1，1010 还
+    s.submit("b", 2, 20)       # m2，1020 还
+    head = s.submit("head", 2, 5)
+
+    clk.advance(10)  # 到时但定时器没拿到锁/没运行，只靠页面刷新
+    snap = s.snapshot()
+    h = s.jobs[head["id"]]
+    assert h["status"] == "running"
+    assert h["machine"] == "m1"
+    assert h["start_at"] == clk.t          # 就在应还卡时刻接班
+    assert h["release_at"] == clk.t + 5    # 时长从该次开跑算起
+    # 页面上的占用与队列同一时刻：head 已不在队列，m1 两张卡都是它
+    assert all(q["job_id"] != head["id"] for q in snap["queue"])
+    m1 = next(m for m in snap["machines"] if m["id"] == "m1")
+    assert all(g["job_id"] == head["id"] for g in m1["gpus"])
+
+
+def test_catch_up_chain_with_backfill(sched):
+    """补调度时插跑作业也按原规则在各自的应还卡时刻接班。"""
+    s, clk = sched
+    s.submit("a", 2, 10)            # m1 占满，1010 还
+    s.submit("b", 1, 10)            # m2-gpu0，1010 还
+    head = s.submit("head", 2, 5)   # ETA 1010
+    short = s.submit("short", 1, 5)  # 插跑 m2-gpu1，1005 还，不挡 ETA
+    assert s.jobs[short["id"]]["status"] == "running"
+    assert s.jobs[short["id"]]["release_at"] == 1005
+
+    clk.advance(30)  # 直接跳到 1030，中间不 tick
+    s.tick()
+
+    assert s.jobs[short["id"]]["start_at"] == 1000
+    assert s.jobs[short["id"]]["release_at"] == 1005
+    h = s.jobs[head["id"]]
+    assert h["start_at"] == 1010          # 1010 一到就接班
+    assert h["release_at"] == 1015
+    assert h["status"] == "done"
+    assert all(
+        not g["busy"] for m in s.snapshot()["machines"] for g in m["gpus"]
+    )
+
+
+def test_timer_fired_late_still_catches_up(sched):
+    """定时器线程晚醒：_timer_fired 入口也要补齐错过的调度。"""
+    s, clk = sched
+    a = s.submit("a", 2, 10)       # m1，1010 还
+    s.submit("b", 2, 20)           # m2，1020 还
+    head = s.submit("head", 2, 5)  # 两台机器都满 -> 排队，ETA 1010
+    deadline = s._timer_deadline   # 武装到最早还卡时刻 1010
+    assert deadline == 1010
+
+    clk.advance(25)  # 定时器现在才拿到锁，已晚了 15s
+    s._timer_fired(deadline)
+
+    h = s.jobs[head["id"]]
+    assert h["status"] == "done"
+    assert h["start_at"] == 1010
+    assert h["release_at"] == 1015
+    assert all(
+        not g["busy"] for m in s.snapshot()["machines"] for g in m["gpus"]
+    )
+
+
+def test_extend_rejected_for_expired_job(sched):
+    """已到期（已自动还卡）的作业拒绝续时，且状态不会被续时救活。"""
+    s, clk = sched
+    j = s.submit("j", 1, 10)
+    assert j["status"] == "running"
+
+    clk.advance(10)  # 恰好到期
+    with pytest.raises(SchedulerError):
+        s.extend(j["id"], 5)
+    assert s.jobs[j["id"]]["status"] == "done"
+    assert s.jobs[j["id"]]["extensions"] == []
+    assert s.jobs[j["id"]]["release_at"] == 1010
+
+    # 再晚一点同样拒绝
+    clk.advance(50)
+    with pytest.raises(SchedulerError):
+        s.extend(j["id"], 5)
+
+
+def test_extend_judged_by_head_eta_at_processing_time(sched):
+    """续时判定以补齐之后、处理时刻应有的队首 ETA 为准。"""
+    s, clk = sched
+    a = s.submit("a", 2, 20)        # m1，1020 还
+    s.submit("b", 2, 10)            # m2，1010 还
+    s.submit("head", 2, 100)        # 1010 在 m2 接班，占到 1110
+    k = s.submit("k", 2, 5)         # 队尾；head 接班后成为队首
+
+    # 跳到 1012 不 tick：续时申请先补齐 -> head 已在 1010 开跑，
+    # k 成为队首，ETA = min(m1:1020, m2:1110) = 1020
+    clk.advance(12)
+    snap = s.snapshot()
+    assert [q["job_id"] for q in snap["queue"]] == [k["id"]]
+    assert snap["head_eta_in_sec"] == 8  # 1020 - 1012
+
+    # a 续到 1025 会越过当前队首 ETA 1020，且 m2 要到 1110 才空 -> 无可行安排，拒绝
+    with pytest.raises(SchedulerError):
+        s.extend(a["id"], 5)
+    assert s.jobs[a["id"]]["release_at"] == 1020  # 还卡时刻不变
